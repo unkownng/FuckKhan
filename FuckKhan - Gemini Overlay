@@ -1,0 +1,816 @@
+// ==UserScript==
+// @name          FuckKhan - Gemini Overlay
+// @namespace    http://tampermonkey.net/
+// @version      Beta 1.6.1
+// @description  WE love khan Academy (This is not the final version so expect some bugs especially with the auto typer)
+// @author       @hfvo on discord
+// @match        https://khanacademy.org/*
+// @match        https://www.khanacademy.org/*
+// @match        https://*.khanacademy.org/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @connect      generativelanguage.googleapis.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  /**************** CONFIG ****************/
+  const LIST_MODELS_URL = "https://generativelanguage.googleapis.com/v1/models?key=";
+  const GENERATE_CONTENT_PREFIX = "https://generativelanguage.googleapis.com/v1/"; // /v1/{model}:generateContent?key=...
+  const FINAL_PROMPT = "Give ONLY the final answer. No steps, no explanation, no extra words.\n\n";
+
+  const KATEX_CSS = "https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css";
+  const KATEX_JS = "https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.js";
+
+  let API_KEY = GM_getValue("GEMINI_API_KEY", "") || "";
+  let selectedModel = GM_getValue("GEMINI_SELECTED_MODEL", "") || "";
+
+  /**************** UTIL ****************/
+  const safeJSONParse = s => { try { return JSON.parse(s); } catch { return null; } };
+  let shadowRoot = null;
+  const $s = sel => shadowRoot?.querySelector(sel) || null;
+  const setStatus = t => { const e = $s('#status'); if (e) e.textContent = t; };
+  const setOutputHtml = html => { const e = $s('#output'); if (e) e.innerHTML = html; };
+  const setRaw = t => { const e = $s('#raw'); if (e) e.textContent = t; };
+
+  /**************** KaTeX loader & renderer ****************/
+  let katexLoadedPromise = null;
+  function loadKatexOnce() {
+    if (katexLoadedPromise) return katexLoadedPromise;
+    katexLoadedPromise = new Promise((resolve) => {
+      if (window.katex) { resolve(true); return; }
+      try {
+        if (!document.querySelector('link[data-gemini-katex]')) {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = KATEX_CSS;
+          link.setAttribute('data-gemini-katex', '1');
+          document.head.appendChild(link);
+        }
+      } catch (e) { /* ignore */ }
+
+      if (document.querySelector('script[data-gemini-katex]')) {
+        const wait = setInterval(() => { if (window.katex) { clearInterval(wait); resolve(true); } }, 150);
+        setTimeout(() => { clearInterval(wait); resolve(!!window.katex); }, 8000);
+        return;
+      }
+
+      const s = document.createElement('script');
+      s.src = KATEX_JS;
+      s.setAttribute('data-gemini-katex', '1');
+      s.onload = () => { resolve(!!window.katex); };
+      s.onerror = () => { console.warn("GeminiHelper: KaTeX failed to load"); resolve(false); };
+      document.head.appendChild(s);
+      setTimeout(() => resolve(!!window.katex), 9000);
+    });
+    return katexLoadedPromise;
+  }
+
+  function escapeHtml(s) {
+    if (s == null) return '';
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[c]));
+  }
+
+  async function renderMathInHtml(text) {
+    if (!text) return "";
+    const tokenRegex = /\$\$([^$]+?)\$\$|\$([^$\n]+?)\$/gs;
+    let out = "", last = 0, m;
+    while ((m = tokenRegex.exec(text)) !== null) {
+      out += escapeHtml(text.slice(last, m.index));
+      const expr = (m[1] || m[2]).trim();
+      const isDisplay = !!m[1];
+      try {
+        const ok = await loadKatexOnce();
+        if (ok && window.katex && typeof window.katex.renderToString === 'function') {
+          out += window.katex.renderToString(expr, { throwOnError: false, displayMode: isDisplay });
+        } else {
+          out += `<code>${escapeHtml(expr)}</code>`;
+        }
+      } catch (e) {
+        out += `<code>${escapeHtml(expr)}</code>`;
+      }
+      last = tokenRegex.lastIndex;
+    }
+    out += escapeHtml(text.slice(last));
+    if (!/\$/.test(text) && /[\^_\\{}]/.test(text)) {
+      const ok = await loadKatexOnce();
+      if (ok && window.katex && typeof window.katex.renderToString === 'function') {
+        try { return window.katex.renderToString(text.trim(), { throwOnError: false, displayMode: false }); } catch(e) {}
+      }
+    }
+    return out;
+  }
+
+  /**************** Page highlight CSS ****************/
+  function ensurePageHighlightCSS() {
+    if (document.getElementById('gemini-highlight-style')) return;
+    const style = document.createElement('style');
+    style.id = 'gemini-highlight-style';
+    style.textContent = `
+      .gemini-highlight-suggest {
+        transition: box-shadow .22s ease, background-color .22s ease, transform .12s ease;
+        box-shadow: 0 0 0 4px rgba(255, 200, 30, 0.06), 0 6px 18px rgba(0,0,0,0.18) !important;
+        background-color: rgba(255, 230, 120, 0.06) !important;
+        transform: translateY(-1px);
+        border-radius: 10px;
+      }
+      .gemini-input-suggest {
+        transition: box-shadow .22s ease, background-color .22s ease;
+        box-shadow: 0 0 0 4px rgba(50,200,150,0.06) !important;
+        background-color: rgba(50,200,150,0.03) !important;
+        border-radius:6px;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  /**************** UI (Shadow DOM, draggable, stealth) ****************/
+  function createOverlay() {
+    const existingHost = document.querySelector('#gemini-host');
+    if (existingHost) {
+      try { shadowRoot = existingHost.shadowRoot; } catch {}
+      if (shadowRoot) return;
+      try { existingHost.remove(); } catch {}
+    }
+
+    const host = document.createElement('div');
+    host.id = 'gemini-host';
+    host.style.position = 'fixed';
+    host.style.top = '20px';
+    host.style.right = '16px';
+    host.style.zIndex = '2147483647';
+    host.style.pointerEvents = 'auto';
+
+    shadowRoot = host.attachShadow({ mode: 'open' });
+
+    // Subtle purple border added: border + transition + hover color increase (very subtle)
+    shadowRoot.innerHTML = `
+      <style>
+        :host { all: initial; }
+        .box {
+          width:420px;
+          max-height:72vh;
+          overflow:auto;
+          background: rgba(15,15,16,0.88);
+          color:#eee;
+          font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+          border-radius:12px;
+          padding:10px;
+          box-shadow:0 8px 28px rgba(0,0,0,.45);
+          opacity:0.12;
+          transition:opacity .18s ease, box-shadow .18s ease, transform .08s ease, border-color .18s ease;
+          backdrop-filter: blur(2px);
+          user-select:none;
+          /* subtle purple line */
+          border: 1px solid rgba(153,102,255,0.10);
+        }
+        .box:hover {
+          opacity:0.95;
+          box-shadow:0 12px 40px rgba(0,0,0,.65);
+          user-select:auto;
+          border-color: rgba(153,102,255,0.26);
+        }
+        .box.dragging {
+          opacity:1;
+          box-shadow:0 16px 50px rgba(0,0,0,.7);
+          border-color: rgba(153,102,255,0.30);
+        }
+        .header { cursor: grab; display:flex; gap:8px; align-items:center; }
+        .header:active { cursor:grabbing; }
+        button, select, input[type="checkbox"] {
+          background:#2b2b2b;
+          color:#fff;
+          border:0;
+          border-radius:6px;
+          padding:6px 8px;
+          cursor:pointer;
+          font-size:13px;
+        }
+        label.inline { display:flex; align-items:center; gap:6px; color:#ddd; font-size:13px; }
+        #output { margin-top:8px; white-space:pre-wrap; color:#e6e6e6; }
+        code { background: rgba(255,255,255,0.03); padding:2px 4px; border-radius:4px; font-family:monospace; }
+        details { margin-top:8px; color:#cfcfcf; font-size:12px; }
+        #status { margin-top:6px; font-size:12px; opacity:0.95; color:#cfcfcf; }
+        .row { display:flex; gap:8px; align-items:center; margin-top:8px; }
+        select { min-width:160px; }
+      </style>
+
+      <div class="box" id="box">
+        <div class="header" id="drag">
+          <strong style="flex:1">FuckKhan</strong>
+          <button id="ask" title="Ask Gemini">Ask</button>
+          <button id="setkey" title="Set API key">Key</button>
+          <button id="refresh" title="Refresh models">↻</button>
+        </div>
+
+        <div class="row">
+          Model:
+          <select id="modelSelect" style="margin-left:8px;flex:1"></select>
+        </div>
+
+        <div id="status">Ready</div>
+        <div id="output"></div>
+        <details><summary>Raw response</summary><pre id="raw" style="white-space:pre-wrap;"></pre></details>
+      </div>
+    `;
+
+    (document.body || document.documentElement).appendChild(host);
+
+    // drag logic
+    const drag = $s('#drag');
+    const box = $s('#box');
+    let ox = 0, oy = 0, dragging = false;
+    host.style.left = host.style.left || '';
+    host.style.top = host.style.top || '';
+
+    drag.addEventListener('mousedown', e => {
+      dragging = true;
+      const r = host.getBoundingClientRect();
+      ox = e.clientX - r.left;
+      oy = e.clientY - r.top;
+      box.classList.add('dragging');
+      host.style.zIndex = 2147483648;
+      e.preventDefault();
+    });
+
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      host.style.left = `${e.clientX - ox}px`;
+      host.style.top  = `${e.clientY - oy}px`;
+      host.style.right = 'auto';
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (dragging) {
+        dragging = false;
+        box.classList.remove('dragging');
+        setTimeout(() => { host.style.zIndex = '2147483647'; }, 200);
+      }
+    });
+
+    // wire UI
+    $s('#ask').onclick = askCurrentQuestion;
+    $s('#setkey').onclick = async () => {
+      const k = prompt("Paste Gemini API key (Default Gemini API Key):", API_KEY || "");
+      if (k === null) return;
+      API_KEY = (k || "").trim();
+      GM_setValue("GEMINI_API_KEY", API_KEY);
+      await listModelsAndPopulate();
+    };
+    $s('#refresh').onclick = listModelsAndPopulate;
+  }
+
+  /**************** MODELS ****************/
+  function listModels() {
+    return new Promise(resolve => {
+      if (!API_KEY) return resolve({ error: "No API key" });
+      const url = LIST_MODELS_URL + encodeURIComponent(API_KEY);
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        timeout: 20000,
+        onload: r => {
+          const json = safeJSONParse(r.responseText);
+          if (!json) resolve({ error: "Invalid JSON from ListModels", raw: r.responseText, status: r.status });
+          else resolve(json);
+        },
+        onerror: () => resolve({ error: "Network error listing models" }),
+        ontimeout: () => resolve({ error: "Timeout listing models" })
+      });
+    });
+  }
+
+  async function listModelsAndPopulate() {
+    setStatus("Listing models…");
+    const sel = $s('#modelSelect');
+    if (!sel) return;
+    sel.innerHTML = "";
+    if (!API_KEY) return setStatus("No API key set");
+    const res = await listModels();
+    if (res?.error) { setStatus("❌ " + res.error); return; }
+    const models = Array.isArray(res.models) ? res.models.map(m => (typeof m === 'string' ? m : m.name)).filter(Boolean) : [];
+    const gemini = models.filter(n => /gemini/i.test(n));
+    const choices = gemini.length ? gemini : models;
+    choices.forEach(n => sel.appendChild(new Option(n, n)));
+    if (selectedModel && choices.includes(selectedModel)) sel.value = selectedModel;
+    else { selectedModel = choices[0] || ""; sel.value = selectedModel; GM_setValue("GEMINI_SELECTED_MODEL", selectedModel); }
+    sel.onchange = () => { selectedModel = sel.value; GM_setValue("GEMINI_SELECTED_MODEL", selectedModel); setStatus("Selected: " + selectedModel); };
+    setStatus("Model ready: " + (selectedModel || "(none)"));
+  }
+
+  /**************** RESPONSE EXTRACTION ****************/
+  function deepFindFirstString(v, depth = 0) {
+    if (!v || typeof v !== "object" || depth > 6) return null;
+    for (const k of Object.keys(v)) {
+      const val = v[k];
+      if (typeof val === "string" && val.trim()) return val.trim();
+      if (typeof val === "object") {
+        const found = deepFindFirstString(val, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function extractTextFromResp(resp) {
+    if (!resp) return { error: "Empty response" };
+    if (resp.error) return { error: resp.error.message || JSON.stringify(resp.error) };
+    try {
+      const cand = resp?.candidates?.[0] ?? resp?.candidates;
+      if (cand) {
+        const content = cand.content ?? (Array.isArray(cand) ? cand : null);
+        if (Array.isArray(content)) {
+          const parts = content.flatMap(c => (c.parts || []).map(p => p.text || "")).filter(Boolean);
+          if (parts.length) return { text: parts.join("\n").trim() };
+        }
+        if (cand.content && Array.isArray(cand.content.parts)) {
+          const parts = cand.content.parts.map(p => p.text || "").filter(Boolean);
+          if (parts.length) return { text: parts.join("\n").trim() };
+        }
+        const probes = [ cand.output?.text, cand.content?.[0]?.parts?.[0]?.text, resp.output?.text, resp.generated_text, resp.text, resp.answer ];
+        for (const p of probes) if (typeof p === 'string' && p.trim().length) return { text: p.trim() };
+      }
+      const deep = deepFindFirstString(resp);
+      if (deep) return { text: deep };
+      return { error: "No textual candidate found", raw: resp };
+    } catch (e) {
+      return { error: "Parse error", raw: resp };
+    }
+  }
+
+  /**************** PAGE AUTOFILL & HINTS ****************/
+  function parseAnswerToken(text) {
+    if (!text) return null;
+    const t = String(text).trim();
+    let unwrap = t.replace(/^\\boxed\{(.+)\}$/, '$1').replace(/^\s*\$+(.+?)\$+\s*$/g, '$1').trim();
+
+    if (/[A-Za-z]/.test(unwrap)) {
+      const letterMatch = unwrap.match(/^\s*([ABCD])\s*[\.\)]?$/i) || unwrap.match(/(?:choice|answer)\s*[:\-\s]*([ABCD])\b/i);
+      if (letterMatch) return { type: 'letter', value: letterMatch[1].toUpperCase() };
+      return { type: 'symbolic', value: unwrap };
+    }
+
+    const letterMatch2 = unwrap.match(/\b([ABCD])\b/i) || unwrap.match(/(?:choice|answer)\s*[:\-\s]*([ABCD])\b/i);
+    if (letterMatch2 && /^\s*[ABCD]\s*[\.\)]?\s*$/i.test(unwrap)) return { type: 'letter', value: letterMatch2[1].toUpperCase() };
+
+    const cleaned = unwrap.replace(/^(answer|ans|=)\s*[:\-]?\s*/i, '').trim();
+
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(cleaned)) return { type: 'number', value: cleaned };
+    if (/^[+-]?\d+\s*\/\s*\d+$/.test(cleaned)) return { type: 'number', value: cleaned.replace(/\s+/g, '') };
+
+    const wordNumMap = { zero: '0', one: '1', two: '2', three: '3', four:'4', five:'5', six:'6', seven:'7', eight:'8', nine:'9', ten:'10' };
+    const wm = cleaned.toLowerCase().match(/^(zero|one|two|three|four|five|six|seven|eight|nine|ten)$/);
+    if (wm) return { type: 'number', value: wordNumMap[wm[1]] };
+
+    return null;
+  }
+
+  function clearPreviousHints() {
+    const prev = document.querySelectorAll('.gemini-highlight-suggest, .gemini-input-suggest');
+    prev.forEach(n => n.classList.remove('gemini-highlight-suggest', 'gemini-input-suggest'));
+  }
+
+  // robust native setter for inputs to help with React-controlled components
+  function setNativeValue(el, value) {
+    try {
+      const proto = Object.getPrototypeOf(el);
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        desc.set.call(el, value);
+      } else {
+        el.value = value;
+      }
+      // dispatch InputEvent with important flags
+      const ev = new InputEvent('input', { bubbles: true, cancelable: true, composed: true, data: String(value), inputType: 'insertText' });
+      el.dispatchEvent(ev);
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    } catch (e) {
+      try { el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; } catch (e2) { return false; }
+    }
+  }
+
+  // fallback typing simulation into element: dispatch key events + setNativeValue
+  async function simulateTypingToElement(el, text, delay = 80) {
+    if (!el || !text) return false;
+    try {
+      // focus element
+      try { el.focus({ preventScroll: true }); } catch {}
+
+      // If contenteditable
+      if (el.isContentEditable) {
+        // use execCommand if available (commonly allowed)
+        try {
+          // try clear selection insertion
+          document.execCommand && document.execCommand('insertText', false, text);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        } catch (e) { /* continue to range method */ }
+
+        try {
+          const sel = window.getSelection();
+          if (sel && sel.rangeCount) {
+            const range = sel.getRangeAt(0);
+            const node = document.createTextNode(text);
+            range.deleteContents();
+            range.insertNode(node);
+            // move caret after inserted node
+            range.setStartAfter(node);
+            range.setEndAfter(node);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            return true;
+          }
+        } catch (e) {}
+      }
+
+      // For inputs and textareas, attempt char-by-char with native setter + key events
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          // synthetic keydown/keypress
+          el.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+          el.dispatchEvent(new KeyboardEvent('keypress', { key: ch, bubbles: true, cancelable: true }));
+          // append to value
+          const newVal = (el.value || '') + ch;
+          setNativeValue(el, newVal);
+          el.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+          await new Promise(r => setTimeout(r, delay));
+        }
+        return true;
+      }
+
+      // fallback: set textContent
+      try {
+        el.textContent = (el.textContent || '') + text;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      } catch (e) {}
+    } catch (e) {
+      // ignore
+    }
+    return false;
+  }
+
+  // Autofill numeric answer to first suitable input / contenteditable area
+  function autofillNumericAnswer(numStr) {
+    if (!numStr) return false;
+    ensurePageHighlightCSS();
+    const selectors = [
+      'input[data-testid="input-with-examples"]',
+      'input.perseus-input',
+      'input[type="text"]',
+      'textarea',
+      'div[contenteditable="true"]',
+      'span[role="textbox"]'
+    ];
+    const all = Array.from(document.querySelectorAll(selectors.join(',')));
+    const candidates = all.filter(i => { try { return i.offsetParent !== null && !i.disabled && !i.readOnly; } catch (e) { return false; } });
+    if (!candidates.length) return false;
+
+    let candidate = candidates.find(i => i.getAttribute && i.getAttribute('data-testid') === 'input-with-examples')
+      || candidates.find(i => i.className && /perseus-input/.test(i.className))
+      || candidates[0];
+
+    try { candidate.focus && candidate.focus({ preventScroll: true }); } catch (e) {}
+    // use robust native setter first
+    if (candidate.tagName === 'INPUT' || candidate.tagName === 'TEXTAREA') {
+      const ok = setNativeValue(candidate, String(numStr));
+      if (ok) {
+        candidate.classList.add('gemini-input-suggest');
+        setTimeout(() => candidate.classList.remove('gemini-input-suggest'), 2400);
+        return true;
+      }
+    }
+    // fallback to simulate typing
+    return simulateTypingToElement(candidate, String(numStr), 60).then(ok => {
+      if (ok) { candidate.classList.add('gemini-input-suggest'); setTimeout(() => candidate.classList.remove('gemini-input-suggest'), 2400); }
+      return ok;
+    }).catch(()=>false);
+  }
+
+  // highlight A/B/C/D choices (do not click)
+  function highlightChoiceLetter(letter) {
+    if (!letter) return false;
+    ensurePageHighlightCSS();
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"], li button'));
+    const candidates = buttons.filter(b => {
+      try {
+        if (!b.offsetParent) return false;
+        const aria = ((b.getAttribute && b.getAttribute('aria-label')) || "") + " " + ((b.getAttribute && b.getAttribute('aria-labelledby')) || "");
+        if (/\(Choice\s*[A-D]\)/i.test(aria) || /Choice\s*[A-D]/i.test(aria)) {
+          return new RegExp('\\b' + letter + '\\b','i').test(aria);
+        }
+        const span = b.querySelector && b.querySelector('span');
+        if (span && span.innerText && span.innerText.trim().toUpperCase() === letter) return true;
+        if ((b.innerText || "").trim().toUpperCase().startsWith(letter)) return true;
+      } catch (e) {}
+      return false;
+    });
+
+    if (candidates.length) {
+      clearPreviousHints();
+      for (const btn of candidates) {
+        btn.classList.add('gemini-highlight-suggest');
+        const li = btn.closest('li');
+        if (li) li.classList.add('gemini-highlight-suggest');
+      }
+      setTimeout(clearPreviousHints, 4200);
+      return true;
+    }
+    return false;
+  }
+
+  /**************** ON-SCREEN KEYPAD HELPERS (type using Khan keypad) ****************/
+  const _wait = ms => new Promise(r => setTimeout(r, ms));
+
+  function findKeypadButtonByTestId(testid) {
+    if (!testid) return null;
+    let container = document.querySelector(`[data-testid="${testid}"]`) || document.querySelector(`[data-test-id="${testid}"]`);
+    if (container) {
+      const btn = container.querySelector('button[type="button"], button');
+      if (btn) return btn;
+      if (container.tagName === 'BUTTON') return container;
+    }
+    const knownLabels = {
+      'PLUS':'Plus','MINUS':'Minus','CDOT':'Multiply','DECIMAL':'Decimal',
+      'LEFT_PAREN':'Left parenthesis','RIGHT_PAREN':'Right parenthesis',
+      'FRAC':'Fraction','SQRT':'Square root','EXP_2':'Square','EXP':'Custom exponent',
+      'BACKSPACE':'Delete','NUM_0':'0','NUM_1':'1','NUM_2':'2','NUM_3':'3','NUM_4':'4','NUM_5':'5','NUM_6':'6','NUM_7':'7','NUM_8':'8','NUM_9':'9'
+    };
+    const label = knownLabels[testid];
+    if (label) {
+      const bb = Array.from(document.querySelectorAll('button[aria-label]')).find(b => (b.getAttribute('aria-label')||'').toLowerCase().includes(label.toLowerCase()));
+      if (bb) return bb;
+    }
+    const fb = document.querySelector(`[data-testid*="${testid}"] button, [data-test-id*="${testid}"] button`);
+    if (fb) return fb;
+    const single = Array.from(document.querySelectorAll('button[aria-label]')).find(b => {
+      const al = (b.getAttribute('aria-label')||'').trim();
+      if (!al) return false;
+      return al.toLowerCase() === testid.toLowerCase() || al.toLowerCase() === testid.toLowerCase() + '';
+    });
+    if (single) return single;
+    return null;
+  }
+
+  async function ensureKeypadPanelVisible(panelId) {
+    if (!panelId) return false;
+    const panel = document.getElementById(panelId) || document.querySelector(`[role="tabpanel"][id="${panelId}"]`);
+    if (panel && (panel.offsetParent !== null || getComputedStyle(panel).display !== 'none')) return true;
+    const tab = document.querySelector(`[role="tab"][aria-controls="${panelId}"], [aria-controls="${panelId}"]`);
+    if (tab) { try { tab.click(); await _wait(140); return true; } catch(e){} }
+    const short = panelId.split('-')[0];
+    const candidateTab = Array.from(document.querySelectorAll('[role="tab"], button, [data-testid]')).find(el => {
+      try { const txt = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('data-testid') || '').toLowerCase(); return txt && txt.indexOf(short.toLowerCase()) !== -1; } catch(e){ return false; }
+    });
+    if (candidateTab) { try { candidateTab.click(); await _wait(140); return true; } catch(e){} }
+    if (panel) {
+      try { panel.style.display = 'block'; panel.style.visibility = 'visible'; await _wait(80); return true; } catch(e) {}
+    }
+    return false;
+  }
+
+  function tokenizeExpression(expr) {
+    if (!expr) return [];
+    const tokens = [];
+    const s = String(expr).trim();
+    for (let i=0;i<s.length;i++) {
+      const ch = s[i];
+      if (/\s/.test(ch)) continue;
+      if (s.slice(i, i+4).toLowerCase() === 'sqrt') { tokens.push('sqrt'); i+=3; continue; }
+      if (/\d/.test(ch)) {
+        let j = i; let num = '';
+        while (j < s.length && /[\d\.]/.test(s[j])) { num += s[j]; j++; }
+        tokens.push(...num.split(''));
+        i = j-1; continue;
+      }
+      if (ch === '^') {
+        if (s[i+1] === '2') { tokens.push('^2'); i += 1; } else tokens.push('^');
+        continue;
+      }
+      if ('+-*/().%'.includes(ch)) {
+        if (ch === '/') tokens.push('/');
+        else if (ch === '*') tokens.push('*');
+        else tokens.push(ch);
+        continue;
+      }
+      if (/[A-Za-z]/.test(ch)) { tokens.push(ch.toLowerCase()); continue; }
+      tokens.push(ch);
+    }
+    return tokens;
+  }
+
+  function mapTokenToTestIds(token) {
+    if (!token) return null;
+    if (/^[0-9]$/.test(token)) return [ `NUM_${token}` ];
+    if (token === '.') return ['DECIMAL'];
+    if (token === '+') return ['PLUS'];
+    if (token === '-') return ['MINUS'];
+    if (token === '*' || token === '×') return ['CDOT'];
+    if (token === '(') return ['LEFT_PAREN'];
+    if (token === ')') return ['RIGHT_PAREN'];
+    if (token === '/') return ['FRAC'];
+    if (token === '^2') return ['EXP_2'];
+    if (token === '^') return ['EXP'];
+    if (token === 'sqrt') return ['SQRT'];
+    if (token === 'backspace') return ['BACKSPACE'];
+    if (token === '%') return ['PERCENT'];
+    if (token === 'neg') return ['NEGATIVE'];
+    if (/^[a-z]$/.test(token)) return [ token ];
+    return null;
+  }
+
+  async function typeUsingKeypad(expression, opts={ interKeyDelay: 100 }) {
+    if (!expression) return false;
+    const PANEL_SEQUENCE = [ 'Numbers-panel', 'Operators-panel', 'Extras-panel' ];
+    const tokens = tokenizeExpression(expression);
+    if (!tokens.length) return false;
+
+    const inputs = Array.from(document.querySelectorAll('input[data-testid="input-with-examples"], input.perseus-input, input[type="text"], textarea, [contenteditable="true"]'));
+    if (inputs.length) { try { inputs[0].focus({ preventScroll:true }); } catch(e){} }
+
+    for (let i=0;i<tokens.length;i++) {
+      const token = tokens[i];
+      const testids = mapTokenToTestIds(token);
+      let clicked = false;
+
+      if (!testids || !testids.length) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+          const ok = await simulateTypingToElement(active, token, Math.max(40, opts.interKeyDelay-20)).catch(()=>false);
+          if (ok) clicked = true;
+          await _wait(opts.interKeyDelay || 90);
+        }
+        if (!clicked) console.warn('GeminiKeypad: no mapping and no focused input for token', token);
+        continue;
+      }
+
+      for (const tid of testids) {
+        let btn = findKeypadButtonByTestId(tid);
+        if (btn) {
+          try { btn.focus({preventScroll:true}); btn.click(); clicked = true; await _wait(opts.interKeyDelay || 110); break; } catch(e){}
+        }
+        for (const panel of PANEL_SEQUENCE) {
+          await ensureKeypadPanelVisible(panel);
+          btn = findKeypadButtonByTestId(tid);
+          if (btn) { try { btn.focus({preventScroll:true}); btn.click(); clicked = true; await _wait(opts.interKeyDelay || 110); break; } catch(e){} }
+        }
+        if (clicked) break;
+      }
+
+      if (!clicked) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+          const ok = await simulateTypingToElement(active, token, Math.max(40, opts.interKeyDelay-20)).catch(()=>false);
+          if (ok) clicked = true;
+        }
+      }
+
+      if (!clicked) console.warn('GeminiKeypad: failed to input token', token);
+    }
+
+    return true;
+  }
+
+  /**************** SIMPLE EXTRACTOR (quick) ****************/
+  function extractTextSimple(resp) {
+    try {
+      const cand = resp?.candidates?.[0];
+      if (cand) {
+        const text = cand.content?.parts?.map(p => p.text).filter(Boolean).join("\n")
+                  || (Array.isArray(cand.content) ? cand.content.flatMap(c => (c.parts || []).map(p => p.text)).filter(Boolean).join("\n") : null)
+                  || cand.output?.text || null;
+        if (text) return text;
+      }
+    } catch (e) {}
+    const deep = deepFindFirstString(resp);
+    return deep || null;
+  }
+
+  /**************** ASK ****************/
+  async function askCurrentQuestion() {
+    try {
+      setStatus("Grabbing question…");
+      setOutputHtml(""); setRaw("");
+      const q = grabQuestionText();
+      if (!q) return setStatus("❌ No question found");
+      if (!selectedModel) await listModelsAndPopulate();
+      if (!selectedModel) return setStatus("❌ No model selected");
+      setStatus("Thinking (final answer only)...");
+      const resp = await new Promise(resolve => {
+        GM_xmlhttpRequest({
+          method: "POST",
+          url: GENERATE_CONTENT_PREFIX + selectedModel + ":generateContent?key=" + encodeURIComponent(API_KEY),
+          headers: { "Content-Type": "application/json" },
+          data: JSON.stringify({ contents: [{ parts: [{ text: FINAL_PROMPT + q }] }] }),
+          timeout: 30000,
+          onload: r => resolve(safeJSONParse(r.responseText)),
+          onerror: () => resolve({ error: "Network error" }),
+          ontimeout: () => resolve({ error: "Timeout" })
+        });
+      });
+
+      setRaw(JSON.stringify(resp, null, 2));
+      const extracted = extractTextFromResp(resp);
+      if (extracted.error) {
+        setStatus("❌ " + extracted.error);
+        setOutputHtml(escapeHtml(String(extracted.error)));
+        return;
+      }
+
+      const plainText = extracted.text || extractTextSimple(resp) || "";
+      const renderedHtml = await renderMathInHtml(plainText || "");
+      setOutputHtml(renderedHtml || escapeHtml(plainText || ""));
+      setStatus("✅ Done");
+
+      ensurePageHighlightCSS();
+      clearPreviousHints();
+
+      const token = parseAnswerToken(plainText);
+      if (token) {
+        if (token.type === 'number') {
+          const ok = autofillNumericAnswer(token.value);
+          if (ok) setStatus("✅ Filled numeric answer: " + token.value);
+          else setStatus("⚠️ Numeric found but no input found: " + token.value);
+        } else if (token.type === 'letter') {
+          const ok = highlightChoiceLetter(token.value);
+          if (ok) setStatus("✅ Highlighted choice " + token.value);
+          else setStatus("⚠️ Choice letter found but no matching button");
+        } else if (token.type === 'symbolic') {
+          // try keypad typing aggressively
+          const attempt = await typeUsingKeypad(token.value, { interKeyDelay: 90 }).catch(()=>false);
+          if (attempt) setStatus("✅ Typed symbolic answer via keypad (best-effort). No submit.");
+          else {
+            // if keypad failed, try to type into first input using simulateTypingToElement
+            const inputs = Array.from(document.querySelectorAll('input[data-testid="input-with-examples"], input.perseus-input, input[type="text"], textarea, [contenteditable="true"]'));
+            if (inputs.length) {
+              const typed = await simulateTypingToElement(inputs[0], token.value, 70).catch(()=>false);
+              if (typed) setStatus("✅ Typed symbolic into input (fallback). No submit.");
+              else setStatus("ℹ️ Symbolic answer displayed (typing failed)");
+            } else setStatus("ℹ️ Symbolic answer displayed (no input to type into)");
+          }
+        }
+      } else {
+        if (/[A-Za-z]/.test(plainText)) {
+          const attempt = await typeUsingKeypad(plainText, { interKeyDelay: 90 }).catch(()=>false);
+          if (attempt) setStatus("✅ Attempted keypad typing for symbolic answer (no submit)");
+          else setStatus("ℹ️ Symbolic answer displayed (typing unavailable)");
+        }
+      }
+    } catch (e) {
+      setStatus("❌ Unexpected error");
+      setOutputHtml(escapeHtml(String(e)));
+      console.error("GeminiHelper ask error", e);
+    }
+  }
+
+  /**************** QUESTION GRAB ****************/
+  function grabQuestionText() {
+    const selectors = ["main", ".perseus-widget", ".problem-statement", ".question-content", ".exercise-content"];
+    let best = "";
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) {
+        const t = (el.innerText || el.textContent || "").trim();
+        if (t && t.length > best.length) best = t;
+      }
+    }
+    if (!best) {
+      const all = Array.from(document.querySelectorAll("div,p,section,main"));
+      for (const el of all) {
+        const t = (el.innerText || el.textContent || "").trim();
+        if (t.length > best.length && t.length > 40) best = t;
+      }
+    }
+    return best || null;
+  }
+
+  /**************** BOOT ****************/
+  const iv = setInterval(() => {
+    if (document.body) {
+      clearInterval(iv);
+      createOverlay();
+      if (API_KEY) listModelsAndPopulate();
+      else setStatus("Set API key to begin");
+    }
+  }, 300);
+
+  // expose small debug API
+  try {
+    window.__GeminiHelper = {
+      askCurrentQuestion,
+      listModelsAndPopulate,
+      setApiKey: k => { API_KEY = k; GM_setValue("GEMINI_API_KEY", k); listModelsAndPopulate(); },
+      parseAnswerToken,
+      highlightChoiceLetter,
+      autofillNumericAnswer,
+      typeUsingKeypad,
+      simulateTypingToElement
+    };
+  } catch (e) {}
+})();
