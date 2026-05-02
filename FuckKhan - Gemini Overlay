@@ -2,7 +2,7 @@
 // @name          FuckKhan - Gemini Overlay
 // @namespace    http://tampermonkey.net/
 // @version      Beta 1.6.1
-// @description  WE love khan Academy (This is not the final version so expect some bugs especially with the auto typer)
+// @description  WE love khan Academy (This is not the final version so expect some bugs especially with the auto typer - THERE IS NO IMAGE SUPPORT FOR NOW)
 // @author       @hfvo on discord
 // @match        https://khanacademy.org/*
 // @match        https://www.khanacademy.org/*
